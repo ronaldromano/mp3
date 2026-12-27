@@ -10,16 +10,32 @@ from .filenames import parse_filename, sanitize_filename
 from .id3_io import read_tags
 from .lookup import merge_info
 from .models import is_placeholder
-from .normalize import canonical_name
+from .normalize import canonical_artist, canonical_name
 
 SHORT_NAME = re.compile(r"^[A-Z0-9]{1,6}~\d+$", re.IGNORECASE)
 RESERVED = {BACKUP_DIR, OLD_BACKUP_DIR, FALLBACK_TRASH, ".thumbnails"}
 SKIP_DIRS = {"$recycle.bin", "system volume information"}
+DRIVE_ROOT_SKIP_DIRS = SKIP_DIRS | {
+    "recovery",
+    "$winreagent",
+    "config.msi",
+    "documents and settings",
+    "program files",
+    "program files (x86)",
+    "programdata",
+    "users",
+    "windows",
+    "perflogs",
+    "$sysreset",
+    "boot",
+    "efi",
+    "msocache",
+}
 
 
 def canonical_folder_name(name: str) -> str:
     """Misma regla que cantantes y títulos, y un nombre válido para Windows."""
-    cleaned = canonical_name(name)
+    cleaned = canonical_artist(name) or canonical_name(name)
     return sanitize_filename(cleaned) if cleaned else sanitize_filename(name)
 
 
@@ -51,7 +67,8 @@ def normalize_car_folders(destination: Path) -> None:
     """Deja las carpetas del destino con el mismo criterio de nombres."""
     if not destination.is_dir():
         return
-    for path in _folders(destination, recursive=True):
+    skip = _skip_names_for(destination)
+    for path in _folders(destination, recursive=True, skip=skip):
         new_name = canonical_folder_name(path.name)
         if new_name and new_name != path.name:
             try:
@@ -89,7 +106,7 @@ def _shared_artist(folder: Path) -> str:
         info = read_tags(path)
         if not info.artist:
             info = merge_info(info, parse_filename(path))
-        artist = canonical_name(info.artist)
+        artist = canonical_artist(info.artist)
         if not artist or is_placeholder(artist):
             return ""
         artists.add(artist.casefold())
@@ -99,9 +116,23 @@ def _shared_artist(folder: Path) -> str:
     return display if len(artists) == 1 else ""
 
 
-def _folders(root: Path, recursive: bool) -> list[Path]:
+def _skip_names_for(root: Path) -> set[str]:
+    try:
+        resolved = root.resolve()
+    except OSError:
+        resolved = root
+    if resolved.anchor and resolved == Path(resolved.anchor):
+        return DRIVE_ROOT_SKIP_DIRS
+    text = str(root).rstrip("\\/")
+    if len(text) == 2 and text[1] == ":":
+        return DRIVE_ROOT_SKIP_DIRS
+    return SKIP_DIRS
+
+
+def _folders(root: Path, recursive: bool, skip: set[str] | None = None) -> list[Path]:
     if not root.is_dir():
         return []
+    skip = skip if skip is not None else SKIP_DIRS
     found: list[Path] = []
     iterator = root.rglob("*") if recursive else root.iterdir()
     for path in iterator:
@@ -111,7 +142,7 @@ def _folders(root: Path, recursive: bool) -> list[Path]:
             part in RESERVED
             or part.startswith(".")
             or part.startswith("_")
-            or part.casefold() in SKIP_DIRS
+            or part.casefold() in skip
             for part in path.relative_to(root).parts
         ):
             continue

@@ -14,10 +14,19 @@ from pathlib import Path
 from tkinter import filedialog, font as tkfont, messagebox, ttk
 
 from .backup import restore_original
-from .car_export import CarOptions, CarSummary, bytes_pending, export_for_car, free_space, verify_car_copy
+from .car_export import (
+    CarOptions,
+    CarSummary,
+    bytes_pending,
+    car_destination_problem,
+    clear_car_destination,
+    export_for_car,
+    free_space,
+    verify_car_copy,
+)
 from .duplicates import DuplicateGroup, send_to_trash
 from .engine import FileResult, Options, Status, Summary, find_mp3, process_folder
-from .id3_io import read_tags
+from .id3_io import audio_problem, read_tags
 
 BG = "#F4F6F8"
 CARD = "#FFFFFF"
@@ -136,6 +145,13 @@ class MainWindow:
         self._copy_text = ""
         self._original_folder: Path | None = None
         self._original_keys: set[str] | None = None
+        self._results_content_widths = {"antes": 0, "despues": 0, "estado": 0}
+        self._layout_results_busy = False
+        self._layout_compare_busy = False
+        self._layout_results_pending = False
+        self._layout_compare_pending = False
+        self._results_tree_width = 0
+        self._compare_tree_width = 0
 
         self.folder_var = tk.StringVar(value=str(folder) if folder else "")
         self.recursive_var = tk.BooleanVar(value=True)
@@ -149,6 +165,7 @@ class MainWindow:
         self.car_summary: CarSummary | None = None
         self.car_check: tuple[int, int] | None = None
         self.car_space_error = ""
+        self.car_clear_error = ""
         self.want_car_copy = False
         self.car_folder: Path | None = None
 
@@ -276,7 +293,11 @@ class MainWindow:
         self.detail_reason = ttk.Label(box, text="", style="CardMuted.TLabel", justify="left")
         self.detail_reason.pack(anchor="w", pady=(0, 2))
         self.detail_warning = tk.Label(box, text="", fg="#B06000", justify="left", anchor="w")
-        self.compare = ttk.Treeview(box, columns=("campo", "antes", "despues", "estado"), show="headings",
+        compare_box = ttk.Frame(box)
+        compare_box.pack(fill="both", expand=True)
+        compare_box.rowconfigure(0, weight=1)
+        compare_box.columnconfigure(0, weight=1)
+        self.compare = ttk.Treeview(compare_box, columns=("campo", "antes", "despues", "estado"), show="headings",
                                     height=8, selectmode="browse", style="Compact.Treeview")
         for column, title, width in (
             ("campo", "Campo", 70),
@@ -285,16 +306,20 @@ class MainWindow:
             ("estado", "Estado", 110),
         ):
             self.compare.heading(column, text=title, anchor="w")
-            self.compare.column(column, width=self.px(width), minwidth=self.px(44), anchor="w",
-                                stretch=column in ("antes", "despues"))
+            self.compare.column(column, width=self.px(width), minwidth=self.px(44), anchor="w", stretch=False)
         self.compare.tag_configure("found", background="#C8E6C9", font=self.fonts.bold)
         self.compare.tag_configure("changed", background="#FFF4CC", font=self.fonts.bold)
         self.compare.tag_configure("missing", foreground="#B06000")
-        self.compare.pack(fill="both", expand=True)
+        self.compare_scroll = ttk.Scrollbar(compare_box, orient="vertical", command=self.compare.yview)
+        self.compare_hscroll = ttk.Scrollbar(compare_box, orient="horizontal", command=self.compare.xview)
+        self.compare.configure(yscrollcommand=self.compare_scroll.set, xscrollcommand=self.compare_hscroll.set)
+        self.compare.grid(row=0, column=0, sticky="nsew")
+        self.compare_scroll.grid(row=0, column=1, sticky="ns")
         self.compare.bind("<ButtonRelease-1>", self._mark_compare_cell)
         self.compare.bind("<Control-c>", self._copy_marked)
         self.compare.bind("<Control-C>", self._copy_marked)
         self.compare.bind("<Button-3>", self._compare_menu)
+        self.compare.bind("<Configure>", self._layout_compare_columns)
         ttk.Label(box, text="Pulsa un dato y Ctrl+C para copiarlo.", style="CardMuted.TLabel").pack(anchor="w", pady=(3, 0))
         wrapped = (self.detail_title, self.detail_status, self.detail_reason, self.detail_warning)
         box.bind("<Configure>", lambda e: [label.configure(wraplength=max(e.width - 24, 100)) for label in wrapped])
@@ -310,8 +335,12 @@ class MainWindow:
         self.phase_label.pack(side="left")
         self.eta_label = ttk.Label(head, text="", style="CardMuted.TLabel")
         self.eta_label.pack(side="right")
-        self.progress = ttk.Progressbar(box, mode="determinate")
-        self.progress.pack(fill="x", pady=(3, 2))
+        progress_row = ttk.Frame(box)
+        progress_row.pack(fill="x", pady=(3, 2))
+        self.progress = ttk.Progressbar(progress_row, mode="determinate")
+        self.progress.pack(side="left", fill="x", expand=True)
+        self.progress_percent = ttk.Label(progress_row, text="0%", style="Card.TLabel", font=self.fonts.bold, width=5, anchor="e")
+        self.progress_percent.pack(side="right", padx=(8, 0))
 
         chips = ttk.Frame(box)
         chips.pack(fill="x", pady=(4, 0))
@@ -363,6 +392,8 @@ class MainWindow:
 
         table = ttk.Frame(box)
         table.pack(fill="both", expand=True)
+        table.rowconfigure(0, weight=1)
+        table.columnconfigure(0, weight=1)
         columns = ("antes", "despues", "estado")
         self.tree = ttk.Treeview(table, columns=columns, show="headings", selectmode="browse")
         for column, title, width in (
@@ -371,20 +402,21 @@ class MainWindow:
             ("estado", "Estado", 280),
         ):
             self.tree.heading(column, text=title, anchor="w")
-            self.tree.column(column, width=self.px(width), minwidth=self.px(80), anchor="w",
-                             stretch=column != "estado")
+            self.tree.column(column, width=self.px(width), minwidth=self.px(80), anchor="w", stretch=False)
         for tag, color in ROW_COLORS.items():
             self.tree.tag_configure(tag, background=color)
         self.tree.tag_configure("skipped", foreground=GRAY_TEXT)
         self.tree.tag_configure("unchanged", foreground=GRAY_TEXT)
         scroll = ttk.Scrollbar(table, orient="vertical", command=self.tree.yview)
-        self.tree.configure(yscrollcommand=scroll.set)
-        self.tree.pack(side="left", fill="both", expand=True)
-        scroll.pack(side="right", fill="y")
+        self.tree_hscroll = ttk.Scrollbar(table, orient="horizontal", command=self.tree.xview)
+        self.tree.configure(yscrollcommand=scroll.set, xscrollcommand=self.tree_hscroll.set)
+        self.tree.grid(row=0, column=0, sticky="nsew")
+        scroll.grid(row=0, column=1, sticky="ns")
         self.tree.bind("<<TreeviewSelect>>", self._on_tree_select)
         self.tree.bind("<Double-1>", lambda _e: self._play_selected())
         self.tree.bind("<Control-c>", self._copy_marked)
         self.tree.bind("<Control-C>", self._copy_marked)
+        self.tree.bind("<Configure>", self._layout_results_columns)
 
     # ---------- acciones ----------
 
@@ -401,10 +433,9 @@ class MainWindow:
                                 parent=self.root)
             return None
         destination = Path(text).expanduser().resolve()
-        if destination == source or source in destination.parents:
-            messagebox.showerror("Destino no válido",
-                                 "La carpeta destino no puede estar dentro de tu música. Elige un USB u otra carpeta.",
-                                 parent=self.root)
+        problem = car_destination_problem(source, destination)
+        if problem:
+            messagebox.showerror("Destino no válido", problem, parent=self.root)
             return None
         try:
             destination.mkdir(parents=True, exist_ok=True)
@@ -461,18 +492,21 @@ class MainWindow:
         self._copy_text = ""
         self.summary = None
         self.tree.delete(*self.tree.get_children())
+        self._results_content_widths = {"antes": 0, "despues": 0, "estado": 0}
         self._clear_detail()
         self.dup_banner.pack_forget()
         self._update_chips()
         self.car_summary = None
         self.car_check = None
         self.car_space_error = ""
+        self.car_clear_error = ""
         self.want_car_copy = self.car_var.get() and not options.simulate
         self.car_folder = folder
         self._original_keys = None
         self.stop_event.clear()
         self._set_running(True)
         self.phase_label.configure(text="Corrigiendo tags…")
+        self._set_progress(0, 1)
         self.started_at = time.time()
         self._reset_activity("Empieza la corrección. El programa está trabajando.")
         self.worker = threading.Thread(target=self._work, args=(folder, options), daemon=True)
@@ -513,13 +547,30 @@ class MainWindow:
             return
         self.stop_event.clear()
         self._set_running(True)
-        self.phase_label.configure(text="Comprobando la carpeta del auto…")
-        self._note_activity("Comprobando la carpeta del auto y el espacio libre.")
+        self.phase_label.configure(text="Vaciando la carpeta destino antes de copiar…")
+        self._set_progress(0, 1)
+        self._note_activity("Vaciando la carpeta destino antes de copiar.")
         self.worker = threading.Thread(target=self._work_car, args=(folder, car_options), daemon=True)
         self.worker.start()
 
     def _work_car(self, folder: Path, car_options: CarOptions) -> None:
         try:
+            problem = car_destination_problem(folder, car_options.destination)
+            if problem:
+                self.events.put(("car_clear", problem))
+                self.events.put(("car_finished",))
+                return
+            self.events.put(("car_clear_start",))
+            try:
+                clear_car_destination(
+                    folder,
+                    car_options.destination,
+                    on_activity=lambda text: self.events.put(("activity", text)),
+                )
+            except OSError as exc:
+                self.events.put(("car_clear", str(exc)))
+                self.events.put(("car_finished",))
+                return
             self.events.put(("activity", "Revisando qué canciones hay que copiar al auto."))
             needed = bytes_pending(
                 folder,
@@ -540,6 +591,7 @@ class MainWindow:
                 on_progress=lambda index, total, path: self.events.put(("car_progress", index, total, path)),
                 stop=self.stop_event,
                 on_activity=lambda text: self.events.put(("activity", text)),
+                clear_first=False,
             )
             self.events.put(("activity", "Comprobando que la copia al auto quedó completa."))
             checked = verify_car_copy(
@@ -626,9 +678,19 @@ class MainWindow:
     def _on_activity(self, text: str) -> None:
         self._note_activity(text)
 
+    def _set_progress(self, value: float, maximum: float | None = None) -> None:
+        if maximum is not None:
+            self.progress.configure(maximum=max(maximum, 1), value=value)
+        else:
+            self.progress.configure(value=value)
+        total = float(self.progress.cget("maximum") or 1)
+        current = float(self.progress.cget("value") or 0)
+        percent = 0 if total <= 0 else int(round(100 * min(max(current, 0), total) / total))
+        self.progress_percent.configure(text=f"{percent}%")
+
     def _on_start(self, total: int) -> None:
         self.total = total
-        self.progress.configure(maximum=max(total, 1), value=0)
+        self._set_progress(0, max(total, 1))
         self.phase_label.configure(text=f"Procesando {total} archivos…")
         self._note_activity(f"Procesando {total} archivos…")
 
@@ -648,7 +710,7 @@ class MainWindow:
         )
 
     def _on_file(self, index: int, total: int, path: Path) -> None:
-        self.progress.configure(value=index - 1)
+        self._set_progress(index - 1, total)
         self.current_label.configure(text=f"Archivo {index} de {total}:  {path.name}")
         self._note_activity(f"Revisando {index} de {total}: {path.name}")
         done = len(self.results)
@@ -657,7 +719,7 @@ class MainWindow:
             self.eta_label.configure(text=f"Tiempo restante aprox.: {_duration_text(remaining)}")
 
     def _on_quality(self, index: int, total: int, path: Path) -> None:
-        self.progress.configure(maximum=max(total, 1), value=index - 1)
+        self._set_progress(index - 1, max(total, 1))
         self.phase_label.configure(text=f"Analizando la calidad de sonido de los duplicados ({index} de {total})…")
         self.current_label.configure(text=path.name)
         self.eta_label.configure(text="")
@@ -665,7 +727,7 @@ class MainWindow:
 
     def _on_result(self, result: FileResult) -> None:
         self.results.append(result)
-        self.progress.configure(value=result.index)
+        self._set_progress(result.index, result.total)
         self._update_chips()
         if self._matches_filter(result):
             self._insert_row(len(self.results) - 1, result)
@@ -686,7 +748,16 @@ class MainWindow:
     def _on_tags_done(self) -> None:
         self.phase_label.configure(text="Corrección de tags terminada. Comparando la calidad de las canciones repetidas…")
         self.current_label.configure(text="")
+        self._set_progress(0, 1)
         self._note_activity("Corrección de tags terminada. Ahora se comparan las canciones repetidas.")
+
+    def _on_car_clear_start(self) -> None:
+        self.phase_label.configure(text="Vaciando la carpeta destino antes de copiar…")
+        self._note_activity("Vaciando la carpeta destino antes de copiar.")
+
+    def _on_car_clear(self, message: str) -> None:
+        self.car_clear_error = f"La copia para auto no se hizo: {message}"
+        self._note_activity(self.car_clear_error)
 
     def _on_car_space(self, needed: int, available: int) -> None:
         self.car_space_error = (
@@ -697,12 +768,12 @@ class MainWindow:
 
     def _on_car_start(self) -> None:
         self.phase_label.configure(text="Tags corregidos. Copiando para el auto…")
-        self.progress.configure(maximum=1, value=0)
+        self._set_progress(0, 1)
         self.eta_label.configure(text="")
         self._note_activity("Tags corregidos. Copiando para el auto…")
 
     def _on_car_progress(self, index: int, total: int, path: Path) -> None:
-        self.progress.configure(maximum=max(total, 1), value=index)
+        self._set_progress(index, max(total, 1))
         self.phase_label.configure(text=f"Copiando para el auto: {index} de {total}")
         self.current_label.configure(text=path.name)
         self._note_activity(f"Copiando para el auto: {index} de {total} · {path.name}")
@@ -715,7 +786,7 @@ class MainWindow:
         if summary is not None:
             self.summary = summary
         self._set_running(False)
-        self.progress.configure(maximum=1, value=1)
+        self._set_progress(1, 1)
         self.current_label.configure(text="")
         self.eta_label.configure(text=f"Duración: {_duration_text(time.time() - self.started_at)}")
         if (
@@ -725,6 +796,10 @@ class MainWindow:
             and not summary.simulate
             and not self.closing
         ):
+            if summary.verification:
+                self.want_car_copy = False
+                self._show_finish()
+                return
             self.want_car_copy = False
             self.phase_label.configure(text=self._finish_text(summary) + " Indica la carpeta destino del auto.")
             self._note_activity("Corrección terminada. Indica la carpeta destino del auto.")
@@ -735,20 +810,79 @@ class MainWindow:
 
     def _on_car_finished(self) -> None:
         self._set_running(False)
-        self.progress.configure(maximum=1, value=1)
+        self._set_progress(1, 1)
         self.current_label.configure(text="")
         self._show_finish()
 
+    def _process_failed(self) -> bool:
+        summary = self.summary
+        if summary is not None and not summary.simulate and not summary.stopped and summary.verification:
+            return True
+        if self.car_summary is not None and self.car_check is not None:
+            complete, total = self.car_check
+            if _car_copy_failed(self.car_summary, complete, total):
+                return True
+        if getattr(self, "car_space_error", ""):
+            return True
+        if getattr(self, "car_clear_error", ""):
+            return True
+        return False
+
     def _show_finish(self) -> None:
+        failed = self._process_failed()
         rows = self._finish_rows()
         phase = self._finish_text(self.summary)
         self.phase_label.configure(text=phase)
         self._note_activity(phase)
-        SummaryDialog(self.root, "Proceso terminado", rows).show()
+        heading = "Proceso no completado" if failed else "Proceso terminado"
+        SummaryDialog(self.root, heading, rows).show()
+        self._ask_bad_songs()
         self._update_done_status(self.summary)
         self.root.bell()
         if self.closing:
             self.root.destroy()
+
+    def _ask_bad_songs(self) -> None:
+        folder = self.car_folder
+        if folder is None or not folder.is_dir():
+            text = self.folder_var.get().strip().strip('"')
+            folder = Path(text) if text else None
+        if folder is None or not folder.is_dir():
+            return
+        songs = collect_bad_songs(folder, self.results)
+        if not songs:
+            return
+        simulate = bool(self.summary and self.summary.simulate)
+        delete = BadSongsDialog(self.root, songs, folder, simulate).show()
+        if not delete:
+            self._note_activity("Las canciones con error se conservaron.")
+            return
+        if simulate:
+            self._note_activity(f"Prueba: se eliminarían {len(songs)} canciones con error. Nada se ha borrado.")
+            messagebox.showinfo(
+                "Modo prueba",
+                f"Se eliminarían {len(songs)} canciones con error. En modo prueba no se borra nada.",
+                parent=self.root,
+            )
+            return
+        removed = 0
+        failed: list[str] = []
+        for path, _reason in songs:
+            if not path.exists():
+                continue
+            error = send_to_trash(path)
+            if error:
+                failed.append(f"{path.name}: {error}")
+            else:
+                removed += 1
+        if failed:
+            messagebox.showerror(
+                "No se pudieron eliminar todas",
+                "Algunas canciones siguen en la carpeta:\n" + "\n".join(failed[:8]),
+                parent=self.root,
+            )
+        self._note_activity(f"Se enviaron {removed} canciones con error a la Papelera.")
+        self.statusbar.configure(text=f"Se enviaron {removed} canciones con error a la Papelera de reciclaje.")
 
     def _update_done_status(self, summary: Summary | None) -> None:
         if summary is not None and summary.network_errors:
@@ -781,10 +915,16 @@ class MainWindow:
             parts.append(f"Prueba terminada: se corregirían {counts['Corregidos']} archivos. Nada se ha guardado.")
         else:
             counts = {name: sum(summary.counts[s] for s in statuses) for name, statuses, _, _ in CHIPS}
-            parts.append(
-                f"Corrección de tags terminada: {len(self.results)} archivos revisados, "
-                f"{counts['Corregidos']} corregidos, {counts['Pendientes']} pendientes."
-            )
+            if summary.verification:
+                parts.append(
+                    f"La corrección no se dio por terminada: {len(self.results)} archivos revisados, "
+                    f"{counts['Corregidos']} corregidos, {counts['Pendientes']} pendientes."
+                )
+            else:
+                parts.append(
+                    f"Corrección de tags terminada: {len(self.results)} archivos revisados, "
+                    f"{counts['Corregidos']} corregidos, {counts['Pendientes']} pendientes."
+                )
         if summary is not None and summary.cleanup:
             cleanup = summary.cleanup
             if cleanup.simulated:
@@ -816,12 +956,13 @@ class MainWindow:
                     f"Copia para auto incompleta: el destino se llenó. "
                     f"Quedaron {complete} de {total} canciones."
                 )
-            elif car.errors or complete < total:
-                detail = "; ".join(f"{name}: {reason}" for name, reason in car.errors[:3])
+            elif _car_copy_failed(car, complete, total):
+                real_errors = _car_real_errors(car)
+                detail = "; ".join(f"{name}: {reason}" for name, reason in real_errors[:3])
                 extra = f" {detail}" if detail else ""
                 parts.append(
                     f"Copia para auto incompleta: {complete} de {total} canciones. "
-                    f"Errores: {len(car.errors)}.{extra}"
+                    f"Errores: {len(real_errors)}.{extra}"
                 )
             else:
                 parts.append(f"Copia para auto terminada: {complete} de {total} canciones están en el destino.")
@@ -830,6 +971,9 @@ class MainWindow:
         elif getattr(self, "car_space_error", ""):
             parts.append(self.car_space_error)
             self.car_space_error = ""
+        elif getattr(self, "car_clear_error", ""):
+            parts.append(self.car_clear_error)
+            self.car_clear_error = ""
         return " ".join(parts)
 
     def _finish_rows(self) -> list[tuple[str, str]]:
@@ -860,6 +1004,8 @@ class MainWindow:
             rows.append(("Auto", f"{complete} de {total}"))
         elif getattr(self, "car_space_error", ""):
             rows.append(("Auto", "Sin espacio"))
+        elif getattr(self, "car_clear_error", ""):
+            rows.append(("Auto", "No se vació"))
         elif self.car_var.get() and summary is not None and summary.stopped:
             rows.append(("Auto", "No se copió"))
         return rows
@@ -884,11 +1030,13 @@ class MainWindow:
 
     def _refresh_table(self) -> None:
         self.tree.delete(*self.tree.get_children())
+        self._results_content_widths = {"antes": 0, "despues": 0, "estado": 0}
         for index, result in enumerate(self.results):
             if self._matches_filter(result):
                 self._insert_row(index, result)
         self._clear_detail()
         self._update_count()
+        self._layout_results_columns()
 
     def _insert_row(self, index: int, result: FileResult) -> None:
         _label, tag = STATUS_LOOK[result.status]
@@ -896,11 +1044,122 @@ class MainWindow:
         status = STATUS_TEXT[result.status]
         if result.status == Status.ERROR and result.message:
             status = f"Error: {result.message}"
+        values = (result.path.name, final, status)
         self.tree.insert(
             "", "end", iid=str(index),
-            values=(result.path.name, final, status),
+            values=values,
             tags=(tag,),
         )
+        self._note_results_widths(values)
+        self._layout_results_columns()
+
+    def _note_results_widths(self, values: tuple[str, str, str]) -> None:
+        for name, text in zip(("antes", "despues", "estado"), values):
+            self._results_content_widths[name] = max(
+                self._results_content_widths.get(name, 0),
+                self.fonts.base.measure(str(text)),
+            )
+
+    def _column_needed_width(self, heading: str, content_width: int, minimum: int) -> int:
+        pad = self.px(22)
+        heading_width = self.fonts.bold.measure(heading)
+        return max(heading_width, content_width, minimum) + pad
+
+    def _apply_flex_columns(
+        self,
+        tree: ttk.Treeview,
+        hscroll: ttk.Scrollbar,
+        fixed: list[tuple[str, int]],
+        flex: str,
+        flex_needed: int,
+        flex_min: int,
+    ) -> None:
+        available = tree.winfo_width()
+        if available < 40:
+            return
+        used = sum(width for _name, width in fixed)
+        leftover = available - used
+        if leftover >= flex_needed:
+            flex_width = leftover
+            need_scroll = False
+        else:
+            flex_width = max(flex_needed, flex_min)
+            need_scroll = used + flex_width > available
+        for name, width in fixed:
+            tree.column(name, width=width, minwidth=width, stretch=False)
+        tree.column(flex, width=flex_width, minwidth=flex_min, stretch=False)
+        if need_scroll:
+            if not hscroll.winfo_ismapped():
+                hscroll.grid(row=1, column=0, sticky="ew")
+        else:
+            hscroll.grid_remove()
+            tree.xview_moveto(0)
+
+    def _layout_results_columns(self, event=None) -> None:
+        if event is not None and getattr(event, "widget", None) is self.tree:
+            if event.width == self._results_tree_width:
+                return
+            self._results_tree_width = event.width
+        if self._layout_results_busy:
+            self._layout_results_pending = True
+            return
+        self._layout_results_busy = True
+        try:
+            antes = self._column_needed_width("Antes", self._results_content_widths["antes"], self.px(80))
+            despues = self._column_needed_width("Después", self._results_content_widths["despues"], self.px(80))
+            estado = self._column_needed_width("Estado", self._results_content_widths["estado"], self.px(80))
+            self._apply_flex_columns(
+                self.tree,
+                self.tree_hscroll,
+                [("antes", antes), ("despues", despues)],
+                "estado",
+                estado,
+                self.px(80),
+            )
+        finally:
+            self.root.after_idle(self._release_results_layout)
+
+    def _release_results_layout(self) -> None:
+        self._layout_results_busy = False
+        if self._layout_results_pending:
+            self._layout_results_pending = False
+            self._layout_results_columns()
+
+    def _layout_compare_columns(self, event=None) -> None:
+        if event is not None and getattr(event, "widget", None) is self.compare:
+            if event.width == self._compare_tree_width:
+                return
+            self._compare_tree_width = event.width
+        if self._layout_compare_busy:
+            self._layout_compare_pending = True
+            return
+        self._layout_compare_busy = True
+        try:
+            widths = {"campo": 0, "antes": 0, "despues": 0, "estado": 0}
+            for iid in self.compare.get_children():
+                values = self.compare.item(iid, "values")
+                for name, text in zip(("campo", "antes", "despues", "estado"), values):
+                    widths[name] = max(widths[name], self.fonts.base.measure(str(text)))
+            campo = self._column_needed_width("Campo", widths["campo"], self.px(44))
+            antes = self._column_needed_width("Antes", widths["antes"], self.px(44))
+            despues = self._column_needed_width("Después", widths["despues"], self.px(44))
+            estado = self._column_needed_width("Estado", widths["estado"], self.px(44))
+            self._apply_flex_columns(
+                self.compare,
+                self.compare_hscroll,
+                [("campo", campo), ("antes", antes), ("despues", despues)],
+                "estado",
+                estado,
+                self.px(44),
+            )
+        finally:
+            self.root.after_idle(self._release_compare_layout)
+
+    def _release_compare_layout(self) -> None:
+        self._layout_compare_busy = False
+        if self._layout_compare_pending:
+            self._layout_compare_pending = False
+            self._layout_compare_columns()
 
     def _update_chips(self) -> None:
         for name, statuses, _, _ in CHIPS:
@@ -960,6 +1219,7 @@ class MainWindow:
         self.detail_reason.configure(text="")
         self.detail_warning.pack_forget()
         self.compare.delete(*self.compare.get_children())
+        self._layout_compare_columns()
         self.play_button.configure(state="disabled")
         self.locate_button.configure(state="disabled")
         self.restore_button.configure(state="disabled")
@@ -995,6 +1255,7 @@ class MainWindow:
             else:
                 tag = ""
             self.compare.insert("", "end", values=(name, old or "—", new_text, field_status), tags=(tag,))
+        self._layout_compare_columns()
 
     def _show_detail(self) -> None:
         result = self._selected()
@@ -1216,6 +1477,117 @@ class SummaryDialog(tk.Toplevel):
         self.destroy()
 
 
+def collect_bad_songs(folder: Path, results: list[FileResult]) -> list[tuple[Path, str]]:
+    """Canciones que siguen en la carpeta y no se pueden escuchar bien."""
+    found: dict[Path, tuple[Path, str]] = {}
+    for result in results:
+        path = result.final_path or result.path
+        if not path.exists():
+            continue
+        problem = audio_problem(path)
+        if problem:
+            found[path.resolve()] = (path, problem)
+        elif result.status == Status.ERROR and result.message:
+            found[path.resolve()] = (path, result.message)
+    if folder.is_dir():
+        for path in find_mp3(folder, True):
+            problem = audio_problem(path)
+            if problem:
+                found[path.resolve()] = (path, problem)
+    return sorted(found.values(), key=lambda item: str(item[0]).casefold())
+
+
+class BadSongsDialog(tk.Toplevel):
+    """Muestra las canciones con error y pregunta si se eliminan."""
+
+    def __init__(
+        self,
+        parent: tk.Tk,
+        songs: list[tuple[Path, str]],
+        folder: Path,
+        simulate: bool = False,
+    ) -> None:
+        super().__init__(parent)
+        self.result = False
+        self.configure(bg=CARD)
+        self.title("Canciones con error")
+        self.transient(parent)
+        self.grab_set()
+        self.resizable(True, True)
+        self.protocol("WM_DELETE_WINDOW", self._keep)
+
+        body = tk.Frame(self, bg=CARD, padx=22, pady=16)
+        body.pack(fill="both", expand=True)
+        tk.Label(body, text="Canciones con error", bg=CARD, fg=INK,
+                 font=("Segoe UI Semibold", 12)).pack(anchor="w")
+        question = (
+            f"Hay {len(songs)} canción(es) que están mal. ¿Quieres eliminarlas?"
+            if not simulate
+            else f"Hay {len(songs)} canción(es) que están mal. En modo prueba no se eliminará nada."
+        )
+        tk.Label(
+            body, text=question, bg=CARD, fg=GRAY_TEXT, font=("Segoe UI", 9),
+            wraplength=520, justify="left",
+        ).pack(anchor="w", pady=(4, 8))
+
+        list_frame = tk.Frame(body, bg=CARD)
+        list_frame.pack(fill="both", expand=True)
+        scroll = ttk.Scrollbar(list_frame)
+        scroll.pack(side="right", fill="y")
+        listing = tk.Listbox(
+            list_frame, height=min(12, max(4, len(songs))), font=("Segoe UI", 9),
+            relief="solid", bd=1, activestyle="none", yscrollcommand=scroll.set,
+        )
+        listing.pack(side="left", fill="both", expand=True)
+        scroll.configure(command=listing.yview)
+        for path, reason in songs:
+            try:
+                label = str(path.resolve().relative_to(folder.resolve()))
+            except ValueError:
+                label = path.name
+            listing.insert("end", f"{label}  ·  {reason}")
+
+        tk.Label(
+            body,
+            text="Si las eliminas, se envían a la Papelera de reciclaje y se pueden recuperar.",
+            bg=CARD, fg=GRAY_TEXT, font=("Segoe UI", 8), wraplength=520, justify="left",
+        ).pack(anchor="w", pady=(8, 0))
+
+        buttons = tk.Frame(body, bg=CARD)
+        buttons.pack(fill="x", pady=(14, 0))
+        tk.Button(
+            buttons, text="No, conservar", command=self._keep, bg="#EEF2F6", fg=INK, relief="flat",
+            font=("Segoe UI Semibold", 9), padx=14, pady=5, cursor="hand2",
+        ).pack(side="right")
+        if not simulate:
+            tk.Button(
+                buttons, text="Sí, eliminar", command=self._delete, bg="#C5221F", fg="white", relief="flat",
+                activebackground="#A50E0E", activeforeground="white",
+                font=("Segoe UI Semibold", 9), padx=16, pady=5, cursor="hand2",
+            ).pack(side="right", padx=(0, 8))
+        self.bind("<Escape>", lambda _e: self._keep())
+        self.update_idletasks()
+        width = max(560, self.winfo_reqwidth())
+        height = max(280, self.winfo_reqheight())
+        x = parent.winfo_rootx() + max((parent.winfo_width() - width) // 2, 0)
+        y = parent.winfo_rooty() + max((parent.winfo_height() - height) // 3, 0)
+        self.geometry(f"{width}x{height}+{x}+{y}")
+
+    def show(self) -> bool:
+        self.wait_window()
+        return self.result
+
+    def _delete(self) -> None:
+        self.result = True
+        self.grab_release()
+        self.destroy()
+
+    def _keep(self) -> None:
+        self.result = False
+        self.grab_release()
+        self.destroy()
+
+
 class CarDestinationDialog(tk.Toplevel):
     """Pide la carpeta destino después de corregir los tags."""
 
@@ -1236,9 +1608,10 @@ class CarDestinationDialog(tk.Toplevel):
                  font=("Segoe UI Semibold", 13)).pack(anchor="w")
         tk.Label(
             body,
-            text="Se conservarán las carpetas de origen y dentro se creará la carpeta de cada cantante. "
-                 "Todas las canciones de ese cantante tendrán el mismo álbum, para que el Tesla las reproduzca juntas. "
-                 "Cada canción se copiará una sola vez.",
+            text="Se conservará la carpeta de origen, por ejemplo Ingles, y dentro la carpeta del cantante con todas sus canciones. "
+                 "En el Tesla, abre Carpetas, entra al origen y luego al cantante para ver sus canciones. "
+                 "Cada canción se copiará una sola vez. "
+                 "El contenido anterior de la carpeta destino se eliminará, también el de la papelera del USB.",
             bg=CARD, fg=GRAY_TEXT, font=("Segoe UI", 9), wraplength=460, justify="left",
         ).pack(anchor="w", pady=(4, 12))
 
@@ -1610,6 +1983,15 @@ def _fit_window(window: tk.Misc, width: int, height: int, min_width: int, min_he
     window.minsize(min(min_width, width), min(min_height, height))
     if isinstance(window, tk.Tk) and sys.platform == "win32" and height >= int(screen_h * 0.88):
         window.state("zoomed")
+
+
+def _car_real_errors(car: CarSummary) -> list[tuple[str, str]]:
+    skip_note = "canción repetida: se copió solo la mejor copia"
+    return [(name, reason) for name, reason in car.errors if reason != skip_note]
+
+
+def _car_copy_failed(car: CarSummary, complete: int, total: int) -> bool:
+    return bool(car.stopped or car.disk_full or complete < total or _car_real_errors(car))
 
 
 def _error_description(message: str) -> str:

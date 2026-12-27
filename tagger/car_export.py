@@ -1,9 +1,15 @@
 """Copia para el auto: la biblioteca original no se toca.
 
-Se conservan las carpetas de origen y, dentro de cada una, se crea la carpeta
-del cantante. Todas las canciones de ese cantante llevan el mismo álbum, con el
-nombre del cantante, para que el Tesla las muestre juntas. Cada canción se copia
-una sola vez.
+Antes de copiar se vacía la carpeta destino elegida, para no dejar canciones
+duplicadas de una copia anterior. En la raíz de un USB también se eliminan de
+forma permanente las canciones que Windows dejó en la papelera, porque el Tesla
+las sigue reproduciendo. Se conserva la carpeta de origen, por ejemplo Ingles,
+y dentro queda la carpeta del cantante con todas sus canciones y sin más
+subcarpetas. En la vista Carpetas del Tesla se abre el origen, luego el
+cantante, y ahí aparecen sus canciones. Todas las canciones de ese cantante
+llevan el mismo álbum, con un nombre distinto al del cantante.
+El Tesla exige un álbum para listar la canción en Artistas. Cada canción se
+copia una sola vez.
 """
 from __future__ import annotations
 
@@ -11,7 +17,6 @@ import os
 import shutil
 import stat
 import threading
-import unicodedata
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -23,12 +28,13 @@ from mutagen.id3 import ID3, ID3NoHeaderError, TALB, TIT2, TPE1, TPE2, TXXX, Enc
 
 from .duplicates import same_song, song_key
 from .engine import find_mp3
-from .filenames import build_filename, parse_filename, sanitize_filename
+from .filenames import build_filename, parse_filename
 from .folders import canonical_folder_name, normalize_car_folders, normalized_relative
 from .id3_io import audio_duration, audio_problem, read_tags
 from .lookup import merge_info, normalize
 from .models import TrackInfo
-from .normalize import canonical_name
+from .normalize import artist_key as shared_artist_key
+from .normalize import canonical_artist
 
 FEATURING = re.compile(r"\s+(?:feat\.?|ft\.?|featuring)\s+", re.IGNORECASE)
 BAND_THE = re.compile(r"\s+(?:&|and)\s+the\s+", re.IGNORECASE)
@@ -38,6 +44,10 @@ ORIGIN_DESC = "WEBELMP3_ORIGEN"
 ALBUM_DESC = "ALBUM_ORIGINAL"
 ARTIST_DESC = "ARTISTA_ORIGINAL"
 UNKNOWN_ARTIST = "Otros artistas"
+# El Tesla agrupa Artistas por Artist + Album y siempre muestra el álbum
+# como segundo nivel. Si el álbum se llama igual que el cantante, aparece
+# otra carpeta con ese mismo nombre. Un álbum vacío oculta la canción.
+CAR_ALBUM = "Todas las canciones"
 
 
 class _MetaCache:
@@ -47,6 +57,17 @@ class _MetaCache:
         self._tags: dict[Path, TrackInfo] = {}
         self._duration: dict[Path, float] = {}
         self._problem: dict[Path, str] = {}
+        self.artist_keys: set[str] = set()
+
+    def remember_artists(self, files: list[Path]) -> None:
+        keys: set[str] = set()
+        for path in files:
+            info, credit = self.credit(path)
+            for name in (info.artist, info.album_artist, credit, car_singer(info) if info.artist or credit else ""):
+                key = artist_key(name or "")
+                if key:
+                    keys.add(key)
+        self.artist_keys = keys
 
     def tags(self, path: Path) -> TrackInfo:
         if path not in self._tags:
@@ -96,9 +117,7 @@ def main_artist(artist: str) -> str:
 
 def artist_key(name: str) -> str:
     """Clave para reconocer el mismo cantante aunque cambien espacios o tildes."""
-    text = unicodedata.normalize("NFKD", name or "")
-    text = "".join(ch for ch in text if not unicodedata.combining(ch))
-    return "".join(ch for ch in text.casefold() if ch.isalnum())
+    return shared_artist_key(name)
 
 
 @dataclass
@@ -228,6 +247,99 @@ def _catalog_for(files: list[Path], cache: _MetaCache | None = None) -> ArtistCa
 
 
 SKIP_DIRS = {"$recycle.bin", "system volume information"}
+DRIVE_ROOT_KEEP_DIRS = SKIP_DIRS | {
+    "recovery",
+    "$winreagent",
+    "config.msi",
+    "documents and settings",
+    "program files",
+    "program files (x86)",
+    "programdata",
+    "users",
+    "windows",
+    "perflogs",
+    "$sysreset",
+    "boot",
+    "efi",
+    "msocache",
+}
+DRIVE_ROOT_KEEP_FILES = {
+    "pagefile.sys",
+    "hiberfil.sys",
+    "swapfile.sys",
+    "dumpstack.log.tmp",
+    "bootmgr",
+    "bootnxt",
+    "bootsect.bak",
+    "boottel.dat",
+}
+
+
+def car_destination_problem(source: Path, destination: Path) -> str:
+    """Impide vaciar o copiar si origen y destino se pisan."""
+    try:
+        source_resolved = source.resolve()
+        destination_resolved = destination.resolve()
+    except OSError as exc:
+        return f"no se pudo revisar la carpeta destino: {exc}"
+    if source_resolved == destination_resolved:
+        return "La carpeta destino es la misma que tu música. Elige otra carpeta."
+    if _inside(destination_resolved, source_resolved):
+        return "La carpeta destino no puede estar dentro de tu música. Elige un USB u otra carpeta."
+    if _inside(source_resolved, destination_resolved):
+        return (
+            "Tu música está dentro de la carpeta destino. "
+            "Si se vaciara el destino, se borraría la biblioteca. Elige otra carpeta."
+        )
+    return ""
+
+
+def clear_car_destination(
+    source: Path,
+    destination: Path,
+    on_activity: Callable[[str], None] | None = None,
+) -> None:
+    """Vacía el destino elegido antes de copiar. No toca la biblioteca de origen."""
+    problem = car_destination_problem(source, destination)
+    if problem:
+        raise OSError(problem)
+    destination.mkdir(parents=True, exist_ok=True)
+    if not destination.is_dir():
+        raise OSError("la carpeta destino no es una carpeta")
+    previous_songs = _songs_to_clear(destination)
+    if on_activity:
+        on_activity("Vaciando la carpeta destino antes de copiar.")
+    failures: list[str] = []
+    if _is_drive_root(destination):
+        _clear_drive_root(destination, failures, on_activity)
+    else:
+        _clear_normal_folder(destination, failures, on_activity)
+    leftover_songs = [path for path in previous_songs if path.exists()]
+    leftover_songs.extend(
+        path for path in _songs_to_clear(destination) if path not in leftover_songs
+    )
+    leftover_songs.extend(
+        path for path in _recycle_mp3(destination) if path not in leftover_songs
+    )
+    if leftover_songs:
+        names = ", ".join(path.name for path in leftover_songs[:5])
+        extra = f" y {len(leftover_songs) - 5} más" if len(leftover_songs) > 5 else ""
+        failures.append(f"todavía quedan canciones anteriores: {names}{extra}")
+    leftover_folders = _leftover_copy_folders(destination)
+    if leftover_folders:
+        names = ", ".join(path.name for path in leftover_folders[:5])
+        extra = f" y {len(leftover_folders) - 5} más" if len(leftover_folders) > 5 else ""
+        failures.append(f"todavía quedan carpetas anteriores de la copia: {names}{extra}")
+    if not _is_drive_root(destination):
+        leftover_items = [path.name for path in destination.iterdir()]
+        if leftover_items:
+            names = ", ".join(leftover_items[:5])
+            extra = f" y {len(leftover_items) - 5} más" if len(leftover_items) > 5 else ""
+            failures.append(f"el destino no quedó vacío: {names}{extra}")
+    if failures:
+        raise OSError("No se pudo vaciar el destino. " + "; ".join(failures[:4]))
+    if on_activity:
+        on_activity("El destino ya no tiene las canciones anteriores. Empieza la copia.")
 
 
 def export_for_car(
@@ -236,12 +348,25 @@ def export_for_car(
     on_progress: Callable[[int, int, Path], None],
     stop: threading.Event | None = None,
     on_activity: Callable[[str], None] | None = None,
+    clear_first: bool = True,
 ) -> CarSummary:
+    problem = car_destination_problem(source, options.destination)
+    if problem:
+        return CarSummary(0, 0, [("copia al auto", problem)], 0, stopped=False)
+    if clear_first:
+        try:
+            clear_car_destination(source, options.destination, on_activity)
+        except OSError as exc:
+            return CarSummary(0, 0, [("copia al auto", str(exc))], 0, stopped=False)
     files = find_mp3(source, recursive=True)
-    if _inside(options.destination, source):
-        files = [path for path in files if not _inside(path, options.destination)]
     cache = _MetaCache()
+    cache.remember_artists(files)
     chosen, skipped_duplicates = _unique_songs(files, cache)
+    source_albums = {
+        path: read_tags(path, normalize=False).album
+        for path in chosen
+        if path.exists()
+    }
     copied = skipped = 0
     errors: list[tuple[str, str]] = []
     artists: set[str] = set()
@@ -276,7 +401,7 @@ def export_for_car(
                 _make_writable(existing)
                 existing.rename(target)
                 existing = target
-        if existing is not None and _copy_is_correct(existing, info, cache):
+        if existing is not None and _copy_is_correct(existing, info, _car_target(source, path, options.destination, cache), cache):
             used_targets.add(existing)
             skipped += 1
             continue
@@ -291,7 +416,7 @@ def export_for_car(
                 shutil.copy2(path, target)
             _make_writable(target)
             _retag_copy(target, info, origin)
-            problems = _verify_copy(target, info, folder, cache)
+            problems = _verify_copy(target, info, _car_target(source, path, options.destination, cache), cache)
             if problems:
                 raise OSError("; ".join(problems))
             copied += 1
@@ -312,6 +437,23 @@ def export_for_car(
     if on_activity:
         on_activity("Normalizando las carpetas de la copia al auto.")
     normalize_car_folders(options.destination)
+    _purge_unexpected_car_layout(source, options, cache)
+    _remove_empty_dirs(options.destination)
+    if on_activity:
+        on_activity("Comprobando en el disco la copia al auto y que la biblioteca no cambió.")
+    complete, total = verify_car_copy(source, options)
+    if complete < total:
+        errors.append(("copia al auto", f"la comprobación final encontró {complete} de {total} canciones"))
+    layout_problems = car_layout_problems(source, options)
+    if layout_problems:
+        errors.append(("copia al auto", layout_problems[0]))
+    for path, album in source_albums.items():
+        if not path.exists():
+            errors.append((path.name, "el archivo original de la biblioteca desapareció"))
+            continue
+        current_album = read_tags(path, normalize=False).album
+        if current_album != album:
+            errors.append((path.name, f"el álbum original de la biblioteca cambió de '{album}' a '{current_album}'"))
     return CarSummary(copied, skipped, errors, len(artists), stopped=False)
 
 
@@ -394,7 +536,7 @@ def _copy_rank(path: Path, cache: _MetaCache | None = None) -> tuple:
 
 
 def _car_target(source: Path, path: Path, destination: Path, cache: _MetaCache | None = None) -> Path:
-    """Conserva la carpeta de origen y dentro crea la carpeta del cantante."""
+    """Deja la canción en Destino/CarpetaOrigen/Cantante/Artista - Titulo.mp3."""
     try:
         relative = path.resolve().relative_to(source.resolve())
     except ValueError:
@@ -402,23 +544,58 @@ def _car_target(source: Path, path: Path, destination: Path, cache: _MetaCache |
     info, credit = _credit_of(path, cache)
     singer = car_singer(info) if (info.artist or credit) else UNKNOWN_ARTIST
     if not info.artist and credit:
-        singer = canonical_name(main_artist(credit)) or UNKNOWN_ARTIST
+        singer = canonical_artist(main_artist(credit)) or UNKNOWN_ARTIST
     filename = build_filename(TrackInfo(title=info.cleaned().title, artist=singer), path)
-    source_folders = normalized_relative(relative.parent)
-    singer_folder = canonical_folder_name(singer)
-    if source_folders.parts and source_folders.name.casefold() == singer_folder.casefold():
-        return destination / source_folders / filename
-    return destination / source_folders / singer_folder / filename
+    singer_folder = canonical_folder_name(singer) or UNKNOWN_ARTIST
+    origin = ""
+    if relative.parent.parts:
+        origin = canonical_folder_name(relative.parent.parts[0])
+    if origin and artist_key(origin) == artist_key(singer_folder):
+        return destination / origin / filename
+    if origin:
+        return destination / origin / singer_folder / filename
+    return destination / singer_folder / filename
+
+
+def car_origin_folders(relative_parent: Path, singer: str, artist_keys: set[str] | None = None) -> Path:
+    """Conserva la carpeta de origen y quita subcarpetas con el nombre del cantante."""
+    parts = list(normalized_relative(relative_parent).parts)
+    if not parts:
+        return Path()
+    singer_key = artist_key(singer)
+    known = set(artist_keys or ())
+    if singer_key:
+        known.add(singer_key)
+    kept = [parts[0]]
+    for part in parts[1:]:
+        if _folder_is_singer_name(part, known):
+            continue
+        kept.append(part)
+    return Path(*kept)
+
+
+def _folder_is_singer_name(folder: str, artist_keys: set[str]) -> bool:
+    key = artist_key(canonical_folder_name(folder) or folder)
+    if not key or not artist_keys:
+        return False
+    if key in artist_keys:
+        return True
+    if len(key) < 5:
+        return False
+    return any(
+        len(artist) >= 5 and (artist.endswith(key) or key.endswith(artist))
+        for artist in artist_keys
+    )
 
 
 def car_singer(info) -> str:
     """Nombre único del cantante en la copia del auto."""
     data = info.cleaned() if hasattr(info, "cleaned") else info
-    return canonical_name(main_artist(data.artist or "")) or UNKNOWN_ARTIST
+    return canonical_artist(main_artist(data.artist or "")) or UNKNOWN_ARTIST
 
 
 def _retag_copy(target: Path, info, origin: str) -> None:
-    """Deja el mismo cantante y el mismo álbum en todas las canciones de ese artista."""
+    """Deja el mismo cantante y un álbum común que no repite su nombre."""
     data = info.cleaned()
     singer = car_singer(data)
     try:
@@ -430,7 +607,7 @@ def _retag_copy(target: Path, info, origin: str) -> None:
         tags.setall("TIT2", [TIT2(encoding=encoding, text=data.title)])
     tags.setall("TPE1", [TPE1(encoding=encoding, text=singer)])
     tags.setall("TPE2", [TPE2(encoding=encoding, text=singer)])
-    tags.setall("TALB", [TALB(encoding=encoding, text=singer)])
+    tags.setall("TALB", [TALB(encoding=encoding, text=CAR_ALBUM)])
     if data.album:
         tags.setall(f"TXXX:{ALBUM_DESC}", [TXXX(encoding=encoding, desc=ALBUM_DESC, text=data.album)])
     if data.artist and data.artist != singer:
@@ -441,11 +618,11 @@ def _retag_copy(target: Path, info, origin: str) -> None:
     tags.save(target, v1=2, v2_version=3)
 
 
-def _copy_is_correct(target: Path, info, cache: _MetaCache | None = None) -> bool:
-    return not _verify_copy(target, info, target.parent, cache)
+def _copy_is_correct(target: Path, info, expected: Path, cache: _MetaCache | None = None) -> bool:
+    return not _verify_copy(target, info, expected, cache)
 
 
-def _verify_copy(target: Path, info, folder: Path, cache: _MetaCache | None = None) -> list[str]:
+def _verify_copy(target: Path, info, expected: Path, cache: _MetaCache | None = None) -> list[str]:
     problems: list[str] = []
     if not target.exists():
         return ["la copia no existe"]
@@ -453,18 +630,26 @@ def _verify_copy(target: Path, info, folder: Path, cache: _MetaCache | None = No
     if problem:
         problems.append(problem)
     written = read_tags(target, normalize=False)
-    expected = info.cleaned()
-    singer = car_singer(expected)
-    if expected.title and written.title != expected.title:
+    cleaned = info.cleaned()
+    singer = car_singer(cleaned)
+    if cleaned.title and written.title != cleaned.title:
         problems.append(f"título quedó '{written.title}'")
     if written.artist != singer:
         problems.append(f"cantante quedó '{written.artist}'")
-    if written.album != singer:
+    if written.album_artist != singer:
+        problems.append(f"artista del álbum quedó '{written.album_artist or '(vacío)'}'")
+    if written.album != CAR_ALBUM:
         problems.append(f"álbum quedó '{written.album or '(vacío)'}'")
-    if target.parent.resolve() != folder.resolve():
-        problems.append("la copia no quedó en la carpeta del cantante")
-    if any(child.is_dir() for child in folder.iterdir()) if folder.is_dir() else False:
-        problems.append("la carpeta del cantante tiene subcarpetas de álbum")
+    if written.album and artist_key(written.album) == artist_key(singer):
+        problems.append("el álbum repite el nombre del cantante")
+    if target.name != expected.name:
+        problems.append(f"el nombre quedó '{target.name}' y debía ser '{expected.name}'")
+    try:
+        same_place = target.resolve() == expected.resolve()
+    except OSError:
+        same_place = False
+    if not same_place:
+        problems.append("la copia no quedó en Destino/CarpetaOrigen/Cantante/Artista - Titulo.mp3")
     return problems
 
 
@@ -496,6 +681,7 @@ def _remove_old_program_copies(
         except OSError:
             pass
         _remove_if_empty(folder)
+        _remove_empty_parents(folder, destination)
 
 
 def _origin_key(path: Path, options: CarOptions) -> str:
@@ -609,6 +795,45 @@ def _remove_if_empty(folder: Path) -> None:
         pass
 
 
+def _remove_empty_parents(folder: Path, destination: Path) -> None:
+    current = folder
+    try:
+        destination_resolved = destination.resolve()
+    except OSError:
+        return
+    while True:
+        try:
+            resolved = current.resolve()
+        except OSError:
+            return
+        if resolved == destination_resolved or destination_resolved not in resolved.parents:
+            return
+        parent = current.parent
+        _remove_if_empty(current)
+        if current.exists():
+            return
+        current = parent
+
+
+def _remove_empty_dirs(destination: Path) -> None:
+    """Quita carpetas vacías que dejó una copia anterior, sin tocar archivos ajenos."""
+    if not destination.is_dir():
+        return
+    folders: list[Path] = []
+    for dirpath, dirnames, _filenames in os.walk(destination):
+        skip = _skip_dir_names(destination)
+        dirnames[:] = [
+            name for name in dirnames
+            if name.casefold() not in skip and not name.startswith(".")
+        ]
+        current = Path(dirpath)
+        if current != destination:
+            folders.append(current)
+    folders.sort(key=lambda item: len(item.parts), reverse=True)
+    for folder in folders:
+        _remove_if_empty(folder)
+
+
 def _remove_broken_copies(destination: Path, filename: str) -> None:
     """Saca de la copia del auto un archivo que no tiene audio reproducible."""
     if not destination.is_dir():
@@ -659,6 +884,7 @@ def verify_car_copy(
     if _inside(options.destination, source):
         files = [path for path in files if not _inside(path, options.destination)]
     cache = _MetaCache()
+    cache.remember_artists(files)
     chosen, _skipped = _unique_songs(files, cache, on_progress)
     complete = 0
     used: set[Path] = set()
@@ -670,7 +896,7 @@ def verify_car_copy(
         target = target_path if target_path.exists() and _same_car_song(target_path, path, cache) else None
         if target is None:
             target = _existing_copy(target_path.parent, target_path.name, origin, used)
-        if target is not None and target.name == target_path.name and _copy_is_correct(target, info, cache):
+        if target is not None and target.name == target_path.name and _copy_is_correct(target, info, target_path, cache):
             used.add(target)
             complete += 1
     used_resolved = {item.resolve() for item in used}
@@ -684,6 +910,9 @@ def verify_car_copy(
                 extras += 1
     if extras:
         complete = max(0, complete - extras)
+    layout_problems = car_layout_problems(source, options, cache)
+    if layout_problems:
+        complete = 0
     return complete, len(playable)
 
 
@@ -697,6 +926,7 @@ def bytes_pending(
     if _inside(options.destination, source):
         files = [path for path in files if not _inside(path, options.destination)]
     cache = _MetaCache()
+    cache.remember_artists(files)
     chosen, _skipped = _unique_songs(files, cache, on_progress)
     pending = 0
     used: set[Path] = set()
@@ -709,7 +939,7 @@ def bytes_pending(
         target = _existing_copy(target_path.parent, target_path.name, origin, used)
         if target is None:
             target = _same_song_target(target_path.parent, target_path.name, path, used, cache)
-        if target is not None and _copy_is_correct(target, info, cache):
+        if target is not None and _copy_is_correct(target, info, target_path, cache):
             used.add(target)
             continue
         pending += path.stat().st_size
@@ -720,10 +950,11 @@ def _music_mp3(root: Path):
     """Recorre solo la música. La papelera y las carpetas del sistema no se tocan."""
     if not root.is_dir():
         return
+    skip = _skip_dir_names(root)
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [
             name for name in dirnames
-            if name.casefold() not in SKIP_DIRS and not name.startswith(".")
+            if name.casefold() not in skip and not name.startswith(".")
         ]
         for name in filenames:
             if name.lower().endswith(".mp3"):
@@ -747,3 +978,362 @@ def _inside(path: Path, folder: Path) -> bool:
         return True
     except ValueError:
         return False
+
+
+def _looks_like_drive_root(path: Path) -> bool:
+    try:
+        if path.anchor and path == Path(path.anchor):
+            return True
+    except (OSError, ValueError):
+        pass
+    text = str(path).rstrip("\\/")
+    return len(text) == 2 and text[1] == ":"
+
+
+def _is_drive_root(path: Path) -> bool:
+    if _looks_like_drive_root(path):
+        return True
+    try:
+        resolved = path.resolve()
+    except OSError:
+        return False
+    return _looks_like_drive_root(resolved)
+
+
+def _keep_on_drive_root(path: Path) -> bool:
+    name = path.name.casefold()
+    if path.is_dir() or _is_link_or_junction(path):
+        return name in DRIVE_ROOT_KEEP_DIRS
+    return name in DRIVE_ROOT_KEEP_FILES
+
+
+def _songs_to_clear(destination: Path) -> list[Path]:
+    if not destination.is_dir():
+        return []
+    songs: list[Path] = []
+    drive_root = _is_drive_root(destination)
+    for dirpath, dirnames, filenames in os.walk(destination):
+        current = Path(dirpath)
+        dirnames[:] = [
+            name for name in dirnames
+            if not _is_link_or_junction(current / name)
+            and (not drive_root or name.casefold() not in DRIVE_ROOT_KEEP_DIRS)
+        ]
+        for name in filenames:
+            if name.lower().endswith(".mp3"):
+                songs.append(current / name)
+    return songs
+
+
+def _clear_normal_folder(
+    destination: Path,
+    failures: list[str],
+    on_activity: Callable[[str], None] | None,
+) -> None:
+    children = list(destination.iterdir())
+    total = len(children)
+    for index, child in enumerate(children, start=1):
+        if on_activity and (index == 1 or index == total or index % 20 == 0):
+            on_activity(f"Vaciando el destino: {index} de {total} · {child.name}")
+        _delete_entry(child, failures)
+
+
+def _clear_drive_root(
+    destination: Path,
+    failures: list[str],
+    on_activity: Callable[[str], None] | None,
+) -> None:
+    children = [child for child in destination.iterdir() if not _keep_on_drive_root(child)]
+    total = len(children)
+    for index, child in enumerate(children, start=1):
+        if on_activity and (index == 1 or index == total or index % 20 == 0):
+            on_activity(f"Vaciando el destino: {index} de {total} · {child.name}")
+        if _is_link_or_junction(child):
+            continue
+        if child.is_file():
+            if child.suffix.lower() == ".mp3":
+                _delete_entry(child, failures)
+            continue
+        if child.is_dir():
+            if _folder_has_mp3(child):
+                _delete_entry(child, failures)
+            else:
+                _delete_music_in_folder(child, failures)
+                _remove_empty_dirs(child)
+                _remove_if_empty(child)
+    _purge_recycle_car_leftovers(destination, failures, on_activity)
+    _remove_empty_dirs(destination)
+
+
+def _delete_music_in_folder(folder: Path, failures: list[str]) -> None:
+    for dirpath, dirnames, filenames in os.walk(folder):
+        current = Path(dirpath)
+        dirnames[:] = [
+            name for name in dirnames
+            if name.casefold() not in DRIVE_ROOT_KEEP_DIRS and not _is_link_or_junction(current / name)
+        ]
+        for name in filenames:
+            if name.lower().endswith(".mp3"):
+                _delete_entry(current / name, failures)
+
+
+def _delete_entry(path: Path, failures: list[str]) -> None:
+    try:
+        if _is_link_or_junction(path):
+            if path.is_dir() and not path.is_symlink():
+                os.rmdir(path)
+            else:
+                path.unlink()
+            return
+        if path.is_file():
+            _make_writable(path)
+            path.unlink()
+            return
+        if path.is_dir():
+            for child in list(path.iterdir()):
+                _delete_entry(child, failures)
+            path.rmdir()
+    except OSError as exc:
+        failures.append(f"no se pudo borrar {path.name}: {exc}")
+
+
+def _is_link_or_junction(path: Path) -> bool:
+    try:
+        if path.is_symlink():
+            return True
+        attributes = getattr(path.lstat(), "st_file_attributes", 0)
+        return bool(attributes & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
+    except OSError:
+        return False
+
+
+def _skip_dir_names(root: Path) -> set[str]:
+    if _is_drive_root(root):
+        return DRIVE_ROOT_KEEP_DIRS
+    return SKIP_DIRS
+
+
+def _recycle_dir(destination: Path) -> Path | None:
+    if not destination.is_dir():
+        return None
+    try:
+        children = list(destination.iterdir())
+    except OSError:
+        return None
+    for child in children:
+        if child.name.casefold() == "$recycle.bin" and child.is_dir():
+            return child
+    return None
+
+
+def _recycle_mp3(destination: Path) -> list[Path]:
+    """Canciones que el Tesla todavía lee dentro de la papelera del USB."""
+    recycle = _recycle_dir(destination)
+    if recycle is None or not _is_drive_root(destination):
+        return []
+    songs: list[Path] = []
+    for dirpath, _dirnames, filenames in os.walk(recycle):
+        current = Path(dirpath)
+        for name in filenames:
+            if name.lower().endswith(".mp3"):
+                songs.append(current / name)
+    return songs
+
+
+def _purge_recycle_car_leftovers(
+    destination: Path,
+    failures: list[str],
+    on_activity: Callable[[str], None] | None,
+) -> None:
+    """Saca de la papelera del USB las copias viejas. El Tesla indexa esa carpeta oculta."""
+    recycle = _recycle_dir(destination)
+    if recycle is None:
+        return
+    if on_activity:
+        on_activity("Quitando de la papelera del USB las canciones de la copia anterior.")
+    try:
+        children = list(recycle.iterdir())
+    except OSError as exc:
+        failures.append(f"no se pudo revisar la papelera del USB: {exc}")
+        return
+    for child in children:
+        if child.name.casefold() == "desktop.ini":
+            continue
+        _delete_entry(child, failures)
+
+
+def _folder_has_mp3(folder: Path) -> bool:
+    if not folder.is_dir():
+        return False
+    for dirpath, dirnames, filenames in os.walk(folder):
+        current = Path(dirpath)
+        dirnames[:] = [
+            name for name in dirnames
+            if name.casefold() not in DRIVE_ROOT_KEEP_DIRS
+            and not name.startswith(".")
+            and not _is_link_or_junction(current / name)
+        ]
+        if any(name.lower().endswith(".mp3") for name in filenames):
+            return True
+    return False
+
+
+def _leftover_copy_folders(destination: Path) -> list[Path]:
+    """Carpetas de una copia anterior que el vaciado de la raíz no debe dejar."""
+    if not destination.is_dir() or not _is_drive_root(destination):
+        return []
+    leftovers: list[Path] = []
+    try:
+        children = list(destination.iterdir())
+    except OSError:
+        return []
+    for child in children:
+        if _keep_on_drive_root(child) or _is_link_or_junction(child):
+            continue
+        if child.is_dir() and (_folder_has_mp3(child) or _is_empty_dir(child)):
+            leftovers.append(child)
+    return leftovers
+
+
+def _is_empty_dir(folder: Path) -> bool:
+    try:
+        return folder.is_dir() and not any(folder.iterdir())
+    except OSError:
+        return False
+
+
+def _expected_car_layout(
+    source: Path,
+    options: CarOptions,
+    cache: _MetaCache | None = None,
+) -> tuple[set[Path], set[Path]]:
+    cache = cache or _MetaCache()
+    files = find_mp3(source, recursive=True)
+    if _inside(options.destination, source):
+        files = [path for path in files if not _inside(path, options.destination)]
+    if not cache.artist_keys:
+        cache.remember_artists(files)
+    chosen, _skipped = _unique_songs(files, cache)
+    expected_files: set[Path] = set()
+    expected_dirs: set[Path] = set()
+    destination = options.destination
+    try:
+        dest_resolved = destination.resolve()
+    except OSError:
+        dest_resolved = destination
+    expected_dirs.add(dest_resolved)
+    for path in chosen:
+        if cache.problem(path):
+            continue
+        target = _car_target(source, path, destination, cache)
+        try:
+            expected_files.add(target.resolve())
+        except OSError:
+            expected_files.add(target)
+        parent = target.parent
+        while True:
+            try:
+                resolved = parent.resolve()
+            except OSError:
+                resolved = parent
+            expected_dirs.add(resolved)
+            if resolved == dest_resolved or dest_resolved not in resolved.parents:
+                break
+            parent = parent.parent
+    return expected_files, expected_dirs
+
+
+def car_layout_problems(
+    source: Path,
+    options: CarOptions,
+    cache: _MetaCache | None = None,
+) -> list[str]:
+    """Falla si queda una carpeta extra del cantante o una canción repetida."""
+    destination = options.destination
+    if not destination.is_dir():
+        return ["la carpeta destino no existe"]
+    cache = cache or _MetaCache()
+    expected_files, expected_dirs = _expected_car_layout(source, options, cache)
+    problems: list[str] = []
+    seen_keys: dict[str, Path] = {}
+    skip = _skip_dir_names(destination)
+    for path in _music_mp3(destination):
+        try:
+            resolved = path.resolve()
+        except OSError:
+            resolved = path
+        if resolved not in expected_files:
+            problems.append(
+                "quedó una canción fuera de Destino/CarpetaOrigen/Cantante/Artista - Titulo.mp3"
+            )
+        key = _file_song_key(path, cache)
+        if key and key in seen_keys and seen_keys[key] != resolved:
+            problems.append(f"canción repetida: {path.name}")
+        elif key:
+            seen_keys[key] = resolved
+    for dirpath, dirnames, _filenames in os.walk(destination):
+        current = Path(dirpath)
+        dirnames[:] = [
+            name for name in dirnames
+            if name.casefold() not in skip and not name.startswith(".")
+        ]
+        if current == destination:
+            continue
+        try:
+            resolved = current.resolve()
+        except OSError:
+            resolved = current
+        if resolved not in expected_dirs:
+            problems.append(f"quedó una subcarpeta extra del cantante u otra carpeta vieja: {current.name}")
+    unique: list[str] = []
+    for item in problems:
+        if item not in unique:
+            unique.append(item)
+    return unique
+
+
+def _purge_unexpected_car_layout(
+    source: Path,
+    options: CarOptions,
+    cache: _MetaCache | None = None,
+) -> None:
+    """Quita copias repetidas y carpetas viejas del cantante que no corresponden."""
+    destination = options.destination
+    if not destination.is_dir():
+        return
+    cache = cache or _MetaCache()
+    expected_files, expected_dirs = _expected_car_layout(source, options, cache)
+    skip = _skip_dir_names(destination)
+    for path in list(_music_mp3(destination)):
+        try:
+            resolved = path.resolve()
+        except OSError:
+            resolved = path
+        if resolved in expected_files:
+            continue
+        folder = path.parent
+        try:
+            _make_writable(path)
+            path.unlink()
+        except OSError:
+            pass
+        _remove_empty_parents(folder, destination)
+    folders: list[Path] = []
+    for dirpath, dirnames, _filenames in os.walk(destination):
+        current = Path(dirpath)
+        dirnames[:] = [
+            name for name in dirnames
+            if name.casefold() not in skip and not name.startswith(".")
+        ]
+        if current != destination:
+            folders.append(current)
+    folders.sort(key=lambda item: len(item.parts), reverse=True)
+    for folder in folders:
+        try:
+            resolved = folder.resolve()
+        except OSError:
+            resolved = folder
+        if resolved in expected_dirs:
+            continue
+        _remove_empty_dirs(folder)
+        _remove_if_empty(folder)

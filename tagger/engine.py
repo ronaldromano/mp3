@@ -372,6 +372,8 @@ def _is_done(current: TrackInfo, stored: TrackInfo, path: Path, rename: bool, re
         return False
     if not data.is_complete() or is_noisy_text(data.title):
         return False
+    if data.artist and not data.album_artist:
+        return False
     if require_verified and not data.verified:
         return False
     if not rename:
@@ -397,7 +399,13 @@ def _plan_change(
 ) -> PlannedChange:
     proposed = apply_catalog(local, match.info) if match else local
     proposed = strip_redundant_artist(proposed).cleaned()
-    proposed = _unify_artist(proposed, artist_names or {})
+    if match:
+        # Con identificación segura manda el artistName del catálogo, ya normalizado en mayúsculas.
+        catalog_artist = canonical_name(match.info.artist) or proposed.artist
+        proposed.artist = catalog_artist
+        proposed.album_artist = canonical_name(match.info.album_artist) or catalog_artist
+    else:
+        proposed = _unify_artist(proposed, artist_names or {})
     if not proposed.album_artist and proposed.artist:
         proposed.album_artist = proposed.artist
     if rename and proposed.title and not is_noisy_text(proposed.title) and not is_placeholder(proposed.title):
@@ -486,6 +494,10 @@ def _rename_kept_files(folder: Path, recursive: bool, reviews: dict, pending: di
     for path in find_mp3(folder, recursive):
         if audio_problem(path):
             continue
+        key = estado.relative_key(folder, path)
+        record = reviews.get(key) or {}
+        if record.get("estado") == estado.REVIEW_ERROR:
+            continue
         raw = read_tags(path, normalize=False)
         info = raw.cleaned()
         if not info.artist or not info.title:
@@ -538,12 +550,15 @@ def verify_library(
             ("título", raw.title, cleaned.title),
             ("artista", raw.artist, cleaned.artist),
             ("álbum", raw.album, cleaned.album),
+            ("artista del álbum", raw.album_artist, cleaned.album_artist),
             ("género", raw.genre, cleaned.genre),
         ):
             if raw_value and clean_value and raw_value != clean_value:
                 problems.append(f"{path.name}: {label} no quedó normalizado ('{raw_value}')")
             if label != "título" and raw_value and is_placeholder(raw_value):
                 problems.append(f"{path.name}: {label} conserva un dato de relleno ('{raw_value}')")
+        if cleaned.artist and not cleaned.album_artist:
+            problems.append(f"{path.name}: falta el artista del álbum")
         info = cleaned
         if not info.artist or not info.title:
             info = merge_info(info, parse_filename(path))

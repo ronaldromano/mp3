@@ -124,6 +124,11 @@ def canonical_name(value: str) -> str:
     return " ".join(fixed)
 
 
+def canonical_artist(value: str) -> str:
+    """Nombre de cantante con la misma regla de mayúsculas. No aplica alias locales."""
+    return canonical_name(value)
+
+
 def canonical_title(value: str) -> str:
     """Normaliza títulos y álbumes con la misma regla que los nombres."""
     return canonical_name(value)

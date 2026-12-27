@@ -4,7 +4,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .normalize import canonical_genre, canonical_name, canonical_title
+from .normalize import canonical_artist, canonical_genre, canonical_title
 
 
 PLACEHOLDER_VALUES = {
@@ -58,9 +58,9 @@ class TrackInfo:
     def cleaned(self) -> TrackInfo:
         return TrackInfo(
             title=canonical_title(_clean_field(self.title)),
-            artist=canonical_name(_clean_field(self.artist)),
+            artist=canonical_artist(_clean_field(self.artist)),
             album=canonical_title(_clean_field(self.album)),
-            album_artist=canonical_name(_clean_field(self.album_artist)),
+            album_artist=canonical_artist(_clean_field(self.album_artist)),
             genre=canonical_genre(_clean_field(self.genre)),
             year=_clean_year(self.year),
             track_number=_clean_track(self.track_number),
