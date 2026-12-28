@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from .models import TrackInfo
+from .models import BIDI_MARKS, TrackInfo, clean_download_text
 
 WINDOWS_INVALID = re.compile(r'[<>:"/\\|?*]')
 TRACK_PREFIX = re.compile(r"^\s*(?:(0\d)\s+|(0?\d{1,2})\s*[-.)\]]\s*)(?=\S)")
@@ -36,6 +36,10 @@ JUNK_TRAILING = re.compile(
 )
 JUNK_LEADING = re.compile(r"^\s*(?:y2mate(?:\.com)?|www\.\S+|\S+\.(?:com|net|org))\s*[-–—|]\s*", re.IGNORECASE)
 WINDOWS_COPY = re.compile(r"\s*(?:\(\d+\)|-\s*(?:copia|copy)(?:\s*\(\d+\))?)\s*$", re.IGNORECASE)
+SUBTITLE_TAIL = re.compile(
+    r"\s*[\(\[]?\s*subtitul\w*(?:\s+en)?(?:\s+espa[nñ]ol|\s+ingl[eé]s|\s+y|\s+and)*[\)\]]?\s*$",
+    re.IGNORECASE,
+)
 
 
 def parse_filename(path: Path) -> TrackInfo:
@@ -82,7 +86,8 @@ def sanitize_filename(name: str) -> str:
 
 
 def clean_text(stem: str) -> str:
-    text = (stem or "").replace("_", " ")
+    text = clean_download_text(stem)
+    text = re.sub(r"\s*[–—]\s*", " - ", text)
     text = re.sub(r"\s+", " ", text).strip()
     text = JUNK_LEADING.sub("", text)
     previous = None
@@ -94,6 +99,7 @@ def clean_text(stem: str) -> str:
         text = JUNK_BRACKETS.sub("", text).strip()
         text = JUNK_TRAILING.sub("", text).strip(" -_|")
         text = BITRATE_TAIL.sub("", text).strip(" -_|")
+        text = SUBTITLE_TAIL.sub("", text).strip(" -_|")
     return re.sub(r"\s+", " ", text).strip(" -_|")
 
 

@@ -2,3 +2,4 @@ mutagen>=1.47.0
 requests>=2.31.0
 numpy>=1.26
 miniaudio>=1.59
+shazamio>=0.8.1

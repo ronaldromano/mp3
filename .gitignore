@@ -5,6 +5,7 @@ __pycache__/
 venv/
 .env
 .env.*
+acoustid.key
 *.log
 _mp3_pendientes.json
 _cambios_originales/

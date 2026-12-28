@@ -5,11 +5,12 @@ import time
 import unicodedata
 from dataclasses import dataclass
 from difflib import SequenceMatcher
+from pathlib import Path
 from typing import Any
 
 import requests
 
-from .models import TrackInfo
+from .models import TrackInfo, is_placeholder
 
 ITUNES_URL = "https://itunes.apple.com/search"
 MUSICBRAINZ_URL = "https://musicbrainz.org/ws/2/recording/"
@@ -51,6 +52,11 @@ REMASTER_NOISE = re.compile(
     r"\s*(?:[\(\[][^\)\]]*remaster[^\)\]]*[\)\]]|\s-\s[^-]*remaster.*$)", re.IGNORECASE
 )
 FILLER_TOKENS = {"feat", "ft", "featuring", "x", "y", "and", "con", "with", "the", "el", "la", "los", "las", "de"}
+SEARCH_JUNK = {
+    "subtitulado", "subtitulada", "subtitulos", "subtitulado", "espanol", "ingles",
+    "official", "lyrics", "lyric", "audio", "video", "hd", "hq", "en", "spanish",
+    "subtitulada", "letra", "videoclip",
+}
 
 
 @dataclass
@@ -65,6 +71,7 @@ class Match:
     info: TrackInfo
     confidence: float
     reason: str
+    duration: float | None = None
 
 
 class MetadataLookup:
@@ -81,7 +88,11 @@ class MetadataLookup:
         filename_hint: TrackInfo,
         filename_text: str,
         duration: float | None,
+        path: Path | None = None,
     ) -> Match | None:
+        if path is not None:
+            from .recognize import recognize_track
+            return recognize_track(path, duration, self)
         refs = _references(current, filename_hint)
         texts = _texts(current, filename_text)
         queries = _queries(refs, filename_text)
@@ -335,7 +346,12 @@ def _references(current: TrackInfo, hint: TrackInfo) -> list[tuple[str, str]]:
     refs: list[tuple[str, str]] = []
     for info in (hint, current):
         data = strip_redundant_artist(info.cleaned())
-        if data.title and not is_noisy_text(data.title) and (data.title, data.artist) not in refs:
+        if (
+            data.title
+            and not is_noisy_text(data.title)
+            and not is_placeholder(data.title)
+            and (data.title, data.artist) not in refs
+        ):
             refs.append((data.title, data.artist))
     return refs
 
@@ -410,7 +426,8 @@ def _verify(candidate: Candidate, refs: list[tuple[str, str]], texts: list[str],
         artist_hit = next((part for part in primary_artists(info.artist) if f" {part} " in padded), "")
         if not artist_hit:
             continue
-        leftover = set(text.split()) - set(title_norm.split()) - artist_tokens - FILLER_TOKENS
+        leftover = set(text.split()) - set(title_norm.split()) - artist_tokens - FILLER_TOKENS - SEARCH_JUNK
+        leftover = {word for word in leftover if not word.isdigit()}
         if len(leftover) <= 1:
             keep(0.93, "el nombre del archivo contiene exactamente artista y título")
 
@@ -506,6 +523,11 @@ def is_sure_match(match: Match | None, current: TrackInfo, filename_hint: TrackI
     info = match.info.cleaned()
     if not info.title or not info.artist:
         return False
+    from .recognize import is_audio_match
+    if is_audio_match(match):
+        if (info.source == "AcoustID" or (match.reason or "").startswith("AcoustID")) and duration and match.duration and abs(duration - match.duration) > 8:
+            return False
+        return match.confidence >= 0.85
     refs = _references(current, filename_hint)
     cut_title = "cortado" in (match.reason or "")
     for title, artist in refs:
@@ -517,8 +539,6 @@ def is_sure_match(match: Match | None, current: TrackInfo, filename_hint: TrackI
         if artist:
             if title_ok and artist_similarity(info.artist, artist) >= ARTIST_MIN:
                 return True
-        elif title_similarity(info.title, title) == 1.0 and _title_specific(title):
-            return True
     blob = normalize(f"{filename_hint.artist} {filename_hint.title} {current.artist} {current.title}")
     if normalize(info.artist) and normalize(info.artist) in blob and normalize(info.title) in blob:
         return True

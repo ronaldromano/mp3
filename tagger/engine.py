@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 import threading
 from dataclasses import dataclass, field
 from enum import Enum
@@ -10,11 +11,11 @@ from typing import Callable
 from . import estado
 from .backup import BACKUP_DIR, OLD_BACKUP_DIR, remember_current, restore_original, save_original
 from .duplicates import FALLBACK_TRASH, CleanupResult, DuplicateGroup, discard_inferior_copies, find_duplicates, repeated_labels
-from .filenames import build_filename, filename_text, parse_filename
+from .filenames import build_filename, clean_text, filename_text, parse_filename, sanitize_filename
 from .folders import folder_problems, normalize_library_folders
 from .id3_io import audio_duration, audio_problem, read_tags, write_tags
 from .lookup import Match, MetadataLookup, apply_catalog, is_noisy_text, is_sure_match, merge_info, strip_redundant_artist
-from .models import PlannedChange, TrackInfo, is_placeholder
+from .models import PlannedChange, TrackInfo, bad_identity, dirty_song_name, is_placeholder
 from .normalize import artist_key, canonical_name
 
 
@@ -111,7 +112,13 @@ def process_folder(
             break
         on_file(index, len(files), path)
         key = estado.relative_key(folder, path)
+        stored_now = read_tags(path, normalize=False)
         reason = "" if options.simulate else estado.skip_reason(reviews.get(key), estado.fingerprint(path))
+        if reason and (
+            bad_identity(path.name, stored_now.title, stored_now.artist)
+            or dirty_song_name(stored_now.title, stored_now.artist)
+        ):
+            reason = ""
         if reason:
             stored = read_tags(path, normalize=False)
             result = FileResult(
@@ -229,18 +236,29 @@ def _process_file(
         stage("despues", stored, stored, stored, path.name, "No se pudieron leer los tags")
         return result(Status.ERROR, "No se pudieron leer los tags", final_path=path, saved=stored)
     from_name = parse_filename(path)
+    if bad_identity(path.name, stored.title, stored.artist):
+        current.title = ""
+        current.artist = ""
+        current.album_artist = ""
     if _is_done(current, stored, path, rename=options.rename, require_verified=lookup is not None):
         stage("despues", stored, stored, stored, path.name, "Sin cambios: ya estaba correcto")
         return result(Status.SKIPPED, "Ya estaba correcto y verificado", final_path=path, change=_unchanged(path, stored), saved=stored)
 
-    local = strip_redundant_artist(merge_info(current, from_name))
+    if lookup:
+        local = current.cleaned()
+    else:
+        local = strip_redundant_artist(merge_info(current, from_name))
     warning = _conflict(current, from_name)
-    stage("durante", stored, local, None, path.name, "Buscando la canción" if lookup else "Preparando los cambios")
+    stage("durante", stored, local, None, path.name, "Reconociendo la pista por el audio" if lookup else "Preparando los cambios")
     duration = audio_duration(path)
-    match = lookup.search(current, from_name, filename_text(path), duration) if lookup else None
+    match = lookup.search(current, from_name, filename_text(path), duration, path) if lookup else None
     if match and not is_sure_match(match, current, from_name, duration):
         match = None
+    if lookup and not match:
+        local = stored.cleaned()
     change = _plan_change(path, stored, local, match, options.rename, artist_names)
+    if lookup and not match and options.rename and not _usable_song_name(change.proposed, path.name):
+        change.new_filename = _normalized_download_name(path)
     stage(
         "durante",
         stored,
@@ -288,7 +306,7 @@ def _process_file(
             return result(Status.ERROR, f"No se pudo guardar: {exc}", **extra)
         saved = read_tags(final_path, normalize=False)
         stage("despues", stored, change.proposed, saved, final_path.name, "Guardado y vuelto a leer del archivo")
-        problems = _verify_saved(final_path, change)
+        problems = _verify_saved(final_path, change, require_identity=bool(match))
         audio_after = audio_problem(final_path)
         if audio_after:
             problems.append(audio_after)
@@ -313,9 +331,10 @@ def _process_file(
     extra["warning"] = warning
     if unverified:
         saved_now = saved if saved is not None else change.proposed
+        note = "No se reconoció la pista por el audio; se normalizaron los datos locales"
         return result(
             Status.PENDING,
-            f"{detail}. Sin coincidencia en internet; se normalizaron los datos locales",
+            f"{detail}. {note}" if updated or needs_local_save else note,
             final_path=final_path,
             saved=saved_now,
             **extra,
@@ -370,7 +389,9 @@ def _is_done(current: TrackInfo, stored: TrackInfo, path: Path, rename: bool, re
         raw.title, raw.artist, raw.album, raw.album_artist, raw.genre
     ):
         return False
-    if not data.is_complete() or is_noisy_text(data.title):
+    if not data.is_complete() or is_noisy_text(data.title) or is_placeholder(stored.title):
+        return False
+    if bad_identity(path.name, stored.title, stored.artist) or dirty_song_name(stored.title, stored.artist):
         return False
     if data.artist and not data.album_artist:
         return False
@@ -435,7 +456,19 @@ def _apply_change(change: PlannedChange, lookup: MetadataLookup | None, match: M
     return target
 
 
-def _verify_tags(saved: Path, change: PlannedChange) -> list[str]:
+def _usable_song_name(info: TrackInfo, path_name: str) -> bool:
+    data = info.cleaned()
+    if not data.artist or not data.title or is_placeholder(data.title) or is_noisy_text(data.title):
+        return False
+    return not (bad_identity(path_name, data.title, data.artist) or dirty_song_name(data.title, data.artist))
+
+
+def _normalized_download_name(path: Path) -> str:
+    stem = clean_text(path.stem) or path.stem
+    return f"{sanitize_filename(stem)}{path.suffix.lower()}"
+
+
+def _verify_tags(saved: Path, change: PlannedChange, require_identity: bool = True) -> list[str]:
     if not saved.exists():
         return [f"el archivo {saved.name} no existe después de guardar"]
     problems: list[str] = []
@@ -460,13 +493,16 @@ def _verify_tags(saved: Path, change: PlannedChange) -> list[str]:
     ):
         if raw_value and clean_value and raw_value != clean_value:
             problems.append(f"{label}: quedó sin normalizar ('{raw_value}')")
-        if label != "título" and raw_value and is_placeholder(raw_value):
+        if raw_value and is_placeholder(raw_value):
             problems.append(f"{label}: quedó un dato de relleno ('{raw_value}')")
+    identity = bad_identity(saved.name, written.title, written.artist)
+    if require_identity and identity:
+        problems.append(identity)
     return problems
 
 
-def _verify_saved(saved: Path, change: PlannedChange) -> list[str]:
-    problems = _verify_tags(saved, change)
+def _verify_saved(saved: Path, change: PlannedChange, require_identity: bool = True) -> list[str]:
+    problems = _verify_tags(saved, change, require_identity=require_identity)
     actual_name = _exact_filename(saved)
     rename_blocked = (
         change.will_rename
@@ -500,11 +536,10 @@ def _rename_kept_files(folder: Path, recursive: bool, reviews: dict, pending: di
             continue
         raw = read_tags(path, normalize=False)
         info = raw.cleaned()
-        if not info.artist or not info.title:
-            info = merge_info(info, parse_filename(path))
-        if not info.title or is_noisy_text(info.title) or is_placeholder(info.title):
-            continue
-        expected = build_filename(info, path)
+        if _usable_song_name(info, path.name):
+            expected = build_filename(info, path)
+        else:
+            expected = _normalized_download_name(path)
         actual = _exact_filename(path)
         if actual == expected:
             continue
@@ -559,11 +594,14 @@ def verify_library(
                 problems.append(f"{path.name}: {label} conserva un dato de relleno ('{raw_value}')")
         if cleaned.artist and not cleaned.album_artist:
             problems.append(f"{path.name}: falta el artista del álbum")
+        if re.search(r"\s[-–—]\s*(?:128|160|192|224|256|320)$", path.stem):
+            problems.append(f"{path.name}: el nombre todavía termina en el bitrate")
         info = cleaned
-        if not info.artist or not info.title:
-            info = merge_info(info, parse_filename(path))
-        if rename and info.title and not is_noisy_text(info.title):
-            expected = build_filename(info, path)
+        if rename:
+            if _usable_song_name(cleaned, path.name):
+                expected = build_filename(cleaned, path)
+            else:
+                expected = _normalized_download_name(path)
             actual = _exact_filename(path)
             taken = path.with_name(expected)
             blocked = expected != actual and taken.exists() and not _same_file(taken, path)

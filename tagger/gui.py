@@ -226,7 +226,7 @@ class MainWindow:
         checks.grid(row=1, column=0, sticky="w", pady=(8, 0))
         self.check_widgets = []
         for position, (text, var) in enumerate((
-            ("Buscar datos en internet (recomendado)", self.internet_var),
+            ("Reconocer la canción por el audio en internet (recomendado)", self.internet_var),
             ("Renombrar Artista - Título", self.rename_var),
             ("Incluir subcarpetas", self.recursive_var),
             ("Modo prueba, sin guardar", self.simulate_var),

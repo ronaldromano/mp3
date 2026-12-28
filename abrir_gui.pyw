@@ -29,6 +29,7 @@ def main() -> int:
         import requests  # noqa: F401
         import numpy  # noqa: F401
         import miniaudio  # noqa: F401
+        import shazamio  # noqa: F401
     except ImportError:
         return _fail(
             "Faltan componentes del programa.\n"

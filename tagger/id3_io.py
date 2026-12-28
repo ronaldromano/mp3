@@ -60,7 +60,7 @@ def write_tags(
     except ID3NoHeaderError:
         tags = ID3()
 
-    _set(tags, TIT2, data.title)
+    _replace(tags, TIT2, "TIT2", data.title)
     _replace(tags, TPE1, "TPE1", data.artist)
     _replace(tags, TALB, "TALB", data.album)
     _replace(tags, TPE2, "TPE2", data.album_artist or data.artist)
